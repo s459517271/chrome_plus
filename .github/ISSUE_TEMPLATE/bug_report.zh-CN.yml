@@ -1,0 +1,47 @@
+name: 错误反馈
+description: 反馈 Chrome++ Next 中的问题
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        强烈建议用 Claude Code、Codex 等 AI Agent 在本机复现问题。把[这份指南](https://github.com/Bush2021/chrome_plus/blob/main/REPORTING.md)发给它，告诉它你遇到了什么问题。
+
+        没有实测依据的反馈会被直接关闭。
+  - type: input
+    id: ai_context
+    attributes:
+      label: AI context
+      description: 如果用了 AI，请注明工具、模型和推理强度。
+      placeholder: Claude Code, Claude Opus 4.5, High
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 请写明复现步骤、预期结果和实际结果。
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: 配置文件
+      description: 只贴 `chrome++.ini` 中复现问题所需的配置。
+      render: ini
+    validations:
+      required: true
+  - type: textarea
+    id: debug_log
+    attributes:
+      label: 调试日志
+      description: |
+        在 `chrome++.ini` 的 `[general]` 下设置 `debug_log=1`，重启 Chrome 并复现问题。
+        附上 `chrome.exe` 同目录下的 `Chrome++_Debug.log`。分享前请删去不想公开的路径、网址和命令。
+    validations:
+      required: true
+  - type: textarea
+    id: attachments
+    attributes:
+      label: 附件
+      description: |
+        涉及标签页、鼠标、键盘或窗口操作时，请附上复现过程的录屏。
+        如果 Chrome 崩溃了，请附上 `Data\Crashpad\reports` 中对应时间的 `.dmp` 文件。

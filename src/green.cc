@@ -2,31 +2,17 @@
 
 #include <windows.h>
 
-#include <lmaccess.h>
 #include <processthreadsapi.h>
-#include <shlwapi.h>
-
-#include "detours.h"
 
 #include "config.h"
-#include "utils.h"
+#include "hooks.h"
 
 namespace {
 
-// Static function pointers for original functions
-static auto RawUpdateProcThreadAttribute = UpdateProcThreadAttribute;
-static auto RawCryptProtectData = CryptProtectData;
-static auto RawCryptUnprotectData = CryptUnprotectData;
-static auto RawLogonUserW = LogonUserW;
-static auto RawIsOS = IsOS;
-static auto RawNetUserGetInfo = NetUserGetInfo;
-static auto RawGetVolumeInformationW = GetVolumeInformationW;
-
-// Enumeration for process creation mitigation policy
-enum ProcessCreationMitigationPolicy : DWORD64 {
-  BlockNonMicrosoftBinariesAlwaysOn = 0x00000001ui64 << 44,
-  Win32kSystemCallDisableAlwaysOn = 0x00000001ui64 << 28
-};
+auto RawUpdateProcThreadAttribute = UpdateProcThreadAttribute;
+auto RawCryptProtectData = CryptProtectData;
+auto RawCryptUnprotectData = CryptUnprotectData;
+auto RawGetVolumeInformationW = GetVolumeInformationW;
 
 BOOL WINAPI FakeGetComputerName(_Out_ LPTSTR lpBuffer,
                                 _Inout_ LPDWORD lpnSize) {
@@ -78,16 +64,35 @@ BOOL WINAPI MyUpdateProcThreadAttribute(
       cbSize >= sizeof(DWORD64)) {
     // https://source.chromium.org/chromium/chromium/src/+/main:sandbox/win/src/process_mitigations.cc;l=362;drc=4c2fec5f6699ffeefd93137d2bf8c03504c6664c
     PDWORD64 policy_value_1 = &(static_cast<PDWORD64>(lpValue))[0];
+    // This DLL has nothing to do in a child process, and one that allows only
+    // Microsoft's DLLs can't load it. The child still needs the import that
+    // loads it into the browser, so Windows' DLL of the same name takes its
+    // place: version.dll, or the lz32.dll setdll adds.
     *policy_value_1 &= ~static_cast<DWORD64>(
-        ProcessCreationMitigationPolicy::BlockNonMicrosoftBinariesAlwaysOn);
-    if (config.IsWin32K()) {
-      *policy_value_1 &= static_cast<DWORD64>(
-          ProcessCreationMitigationPolicy::Win32kSystemCallDisableAlwaysOn);
+        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_MASK);
+    *policy_value_1 |= static_cast<DWORD64>(
+        PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_PREFER_SYSTEM32_ALWAYS_ON);
+    if (config.win32k) {
+      *policy_value_1 &= ~static_cast<DWORD64>(
+          PROCESS_CREATION_MITIGATION_POLICY_WIN32K_SYSTEM_CALL_DISABLE_ALWAYS_ON);
     }
   }
   return RawUpdateProcThreadAttribute(lpAttributeList, dwFlags, Attribute,
                                       lpValue, cbSize, lpPreviousValue,
                                       lpReturnSize);
+}
+
+// Hands back `in` as it is, in a buffer the caller frees with `LocalFree`
+// like one from DPAPI.
+BOOL CopyBlob(const DATA_BLOB& in, DATA_BLOB& out) {
+  auto* data = static_cast<BYTE*>(LocalAlloc(LMEM_FIXED, in.cbData));
+  if (!data) {
+    return FALSE;
+  }
+  memcpy(data, in.pbData, in.cbData);
+  out.cbData = in.cbData;
+  out.pbData = data;
+  return TRUE;
 }
 
 BOOL WINAPI
@@ -98,11 +103,7 @@ MyCryptProtectData(_In_ DATA_BLOB* pDataIn,
                    _In_opt_ CRYPTPROTECT_PROMPTSTRUCT* pPromptStruct,
                    _In_ DWORD dwFlags,
                    _Out_ DATA_BLOB* pDataOut) {
-  pDataOut->cbData = pDataIn->cbData;
-  pDataOut->pbData =
-      static_cast<BYTE*>(LocalAlloc(LMEM_FIXED, pDataOut->cbData));
-  memcpy(pDataOut->pbData, pDataIn->pbData, pDataOut->cbData);
-  return true;
+  return CopyBlob(*pDataIn, *pDataOut);
 }
 
 BOOL WINAPI
@@ -117,88 +118,19 @@ MyCryptUnprotectData(_In_ DATA_BLOB* pDataIn,
                             pvReserved, pPromptStruct, dwFlags, pDataOut)) {
     return true;
   }
-
-  pDataOut->cbData = pDataIn->cbData;
-  pDataOut->pbData =
-      static_cast<BYTE*>(LocalAlloc(LMEM_FIXED, pDataOut->cbData));
-  memcpy(pDataOut->pbData, pDataIn->pbData, pDataOut->cbData);
-  return true;
-}
-
-DWORD WINAPI MyLogonUserW(LPCWSTR lpszUsername,
-                          LPCWSTR lpszDomain,
-                          LPCWSTR lpszPassword,
-                          DWORD dwLogonType,
-                          DWORD dwLogonProvider,
-                          PHANDLE phToken) {
-  DWORD ret = RawLogonUserW(lpszUsername, lpszDomain, lpszPassword, dwLogonType,
-                            dwLogonProvider, phToken);
-
-  SetLastError(ERROR_ACCOUNT_RESTRICTION);
-  return ret;
-}
-
-BOOL WINAPI MyIsOS(DWORD dwOS) {
-  DWORD ret = RawIsOS(dwOS);
-  if (dwOS == OS_DOMAINMEMBER) {
-    return false;
-  }
-
-  return ret;
-}
-
-NET_API_STATUS WINAPI MyNetUserGetInfo(LPCWSTR servername,
-                                       LPCWSTR username,
-                                       DWORD level,
-                                       LPBYTE* bufptr) {
-  NET_API_STATUS ret = RawNetUserGetInfo(servername, username, level, bufptr);
-  if (level == 1 && ret == 0) {
-    LPUSER_INFO_1 user_info = reinterpret_cast<LPUSER_INFO_1>(*bufptr);
-    user_info->usri1_password_age = 0;
-  }
-
-  return ret;
+  return CopyBlob(*pDataIn, *pDataOut);
 }
 
 }  // namespace
 
 void MakeGreen() {
-  auto RawGetComputerNameW = GetComputerNameW;
+  static auto RawGetComputerNameW = GetComputerNameW;
 
-  DetourTransactionBegin();
-  DetourUpdateThread(GetCurrentThread());
-
-  // kernel32.dll
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawGetComputerNameW),
-               reinterpret_cast<void*>(FakeGetComputerName));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawGetVolumeInformationW),
-               reinterpret_cast<void*>(FakeGetVolumeInformation));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawUpdateProcThreadAttribute),
-               reinterpret_cast<void*>(MyUpdateProcThreadAttribute));
-
-  // components/os_crypt/os_crypt_win.cc
-  // crypt32.dll
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawCryptProtectData),
-               reinterpret_cast<void*>(MyCryptProtectData));
-  DetourAttach(reinterpret_cast<LPVOID*>(&RawCryptUnprotectData),
-               reinterpret_cast<void*>(MyCryptUnprotectData));
-
-  if (config.IsShowPassword()) {
-    // advapi32.dll
-    DetourAttach(reinterpret_cast<LPVOID*>(&RawLogonUserW),
-                 reinterpret_cast<void*>(MyLogonUserW));
-
-    // shlwapi.dll
-    DetourAttach(reinterpret_cast<LPVOID*>(&RawIsOS),
-                 reinterpret_cast<void*>(MyIsOS));
-
-    // netapi32.dll
-    DetourAttach(reinterpret_cast<LPVOID*>(&RawNetUserGetInfo),
-                 reinterpret_cast<void*>(MyNetUserGetInfo));
-  }
-
-  auto status = DetourTransactionCommit();
-  if (status != NO_ERROR) {
-    DebugLog(L"MakeGreen failed: {}", status);
-  }
+  // The last two are for components/os_crypt/os_crypt_win.cc.
+  InstallHooks(L"Portable",
+               {{RawGetComputerNameW, FakeGetComputerName},
+                {RawGetVolumeInformationW, FakeGetVolumeInformation},
+                {RawUpdateProcThreadAttribute, MyUpdateProcThreadAttribute},
+                {RawCryptProtectData, MyCryptProtectData},
+                {RawCryptUnprotectData, MyCryptUnprotectData}});
 }

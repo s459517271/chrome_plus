@@ -6,114 +6,55 @@
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <tlhelp32.h>
+#include <wrl/client.h>
 
 #include <algorithm>
-#include <iterator>
+#include <cwchar>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "chromewindow.h"
+#include "com_initializer.h"
 #include "config.h"
+#include "debuglog.h"
+#include "keycombo.h"
+#include "userdatadir.h"
 #include "utils.h"
 
 namespace {
 
+using Microsoft::WRL::ComPtr;
 using HotkeyAction = void (*)();
 
 // Static variables for internal use
 bool is_hide = false;
 std::vector<HWND> hwnd_list;
-std::unordered_map<DWORD, bool> original_mute_states;
-
-#define MOD_NOREPEAT 0x4000
-
-UINT ParseHotkeys(const wchar_t* keys) {
-  UINT mo = 0;
-  UINT vk = 0;
-  std::wstring temp = keys;
-  std::vector<std::wstring> key_parts = StringSplit(temp, L'+');
-
-  static const std::unordered_map<std::wstring, UINT> key_map = {
-      {L"shift", MOD_SHIFT},  {L"ctrl", MOD_CONTROL}, {L"alt", MOD_ALT},
-      {L"win", MOD_WIN},      {L"left", VK_LEFT},     {L"right", VK_RIGHT},
-      {L"up", VK_UP},         {L"down", VK_DOWN},     {L"←", VK_LEFT},
-      {L"→", VK_RIGHT},       {L"↑", VK_UP},          {L"↓", VK_DOWN},
-      {L"esc", VK_ESCAPE},    {L"tab", VK_TAB},       {L"backspace", VK_BACK},
-      {L"enter", VK_RETURN},  {L"space", VK_SPACE},   {L"prtsc", VK_SNAPSHOT},
-      {L"scroll", VK_SCROLL}, {L"pause", VK_PAUSE},   {L"insert", VK_INSERT},
-      {L"delete", VK_DELETE}, {L"end", VK_END},       {L"home", VK_HOME},
-      {L"pageup", VK_PRIOR},  {L"pagedown", VK_NEXT},
-  };
-
-  for (auto& key : key_parts) {
-    std::wstring lower_key;
-    std::transform(key.begin(), key.end(), std::back_inserter(lower_key),
-                   ::tolower);
-
-    if (key_map.count(lower_key)) {
-      if (lower_key == L"shift" || lower_key == L"ctrl" ||
-          lower_key == L"alt" || lower_key == L"win") {
-        mo |= key_map.at(lower_key);
-      } else {
-        vk = key_map.at(lower_key);
-      }
-    } else {
-      TCHAR wch = key[0];
-      if (key.length() == 1)  // Parse single characters A-Z, 0-9, etc.
-      {
-        if (isalnum(wch)) {
-          vk = toupper(wch);
-        } else {
-          vk = LOWORD(VkKeyScan(wch));
-        }
-      } else if (wch == 'F' || wch == 'f')  // Parse the F1-F24 function keys.
-      {
-        if (isdigit(key[1])) {
-          int fx = _wtoi(&key[1]);
-          if (fx >= 1 && fx <= 24) {
-            vk = VK_F1 + fx - 1;
-          }
-        }
-      }
-    }
-  }
-
-  mo |= MOD_NOREPEAT;
-
-  return MAKELPARAM(mo, vk);
-}
+std::unordered_map<std::wstring, bool> original_mute_states;
 
 BOOL CALLBACK SearchChromeWindow(HWND hwnd, LPARAM lparam) {
-  if (IsWindowVisible(hwnd)) {
-    wchar_t buff[256];
-    GetClassNameW(hwnd, buff, 255);
-    if (wcscmp(buff, L"Chrome_WidgetWin_1") ==
-        0)  // || wcscmp(buff, L"Chrome_WidgetWin_2")==0 || wcscmp(buff,
-            // L"SysShadow")==0 )
-    {
-      DWORD pid;
-      GetWindowThreadProcessId(hwnd, &pid);
-      if (pid == GetCurrentProcessId()) {
-        ShowWindow(hwnd, SW_HIDE);
-        hwnd_list.emplace_back(hwnd);
-      }
+  if (IsWindowVisible(hwnd) && IsChromeWindow(hwnd)) {
+    DWORD pid;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId()) {
+      ShowWindow(hwnd, SW_HIDE);
+      hwnd_list.emplace_back(hwnd);
     }
   }
   return true;
 }
 
-std::vector<DWORD> GetAppPids() {
+// This browser and the processes it started, one of which plays its sound.
+// Another Chrome that runs is not the one to hide.
+std::vector<DWORD> GetBrowserPids() {
   std::vector<DWORD> pids;
-  wchar_t current_exe_path[MAX_PATH];
-  GetModuleFileNameW(nullptr, current_exe_path, MAX_PATH);
-  wchar_t* exe_name = wcsrchr(current_exe_path, L'\\');
-  if (exe_name) {
-    ++exe_name;
-  } else {
-    exe_name = current_exe_path;
-  }
+  const DWORD browser_pid = GetCurrentProcessId();
+  const std::wstring exe_name =
+      std::filesystem::path(GetExePath()).filename().wstring();
 
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
   if (snapshot == INVALID_HANDLE_VALUE) {
@@ -125,7 +66,9 @@ std::vector<DWORD> GetAppPids() {
 
   if (Process32FirstW(snapshot, &pe32)) {
     do {
-      if (_wcsicmp(pe32.szExeFile, exe_name) == 0) {
+      if ((pe32.th32ProcessID == browser_pid ||
+           pe32.th32ParentProcessID == browser_pid) &&
+          _wcsicmp(pe32.szExeFile, exe_name.c_str()) == 0) {
         pids.emplace_back(pe32.th32ProcessID);
       }
     } while (Process32NextW(snapshot, &pe32));
@@ -135,131 +78,181 @@ std::vector<DWORD> GetAppPids() {
   return pids;
 }
 
+std::optional<std::wstring> GetSessionKey(IAudioSessionControl2* session2) {
+  if (!session2) {
+    return std::nullopt;
+  }
+  LPWSTR session_id = nullptr;
+  if (SUCCEEDED(session2->GetSessionInstanceIdentifier(&session_id)) &&
+      session_id) {
+    std::wstring key(session_id);
+    CoTaskMemFree(session_id);
+    return key;
+  }
+  return std::nullopt;
+}
+
+void ProcessAudioSession(IAudioSessionControl* session,
+                         const std::vector<DWORD>& pids,
+                         bool set_mute,
+                         bool save_mute_state) {
+  ComPtr<IAudioSessionControl2> session2;
+  if (FAILED(session->QueryInterface(IID_PPV_ARGS(&session2)))) {
+    return;
+  }
+
+  DWORD session_pid = 0;
+  if (FAILED(session2->GetProcessId(&session_pid))) {
+    return;
+  }
+
+  if (!std::ranges::contains(pids, session_pid)) {
+    return;
+  }
+
+  ComPtr<ISimpleAudioVolume> volume;
+  if (FAILED(session2->QueryInterface(IID_PPV_ARGS(&volume)))) {
+    return;
+  }
+
+  auto session_key = GetSessionKey(session2.Get());
+
+  if (save_mute_state && session_key) {
+    BOOL is_muted = FALSE;
+    if (SUCCEEDED(volume->GetMute(&is_muted))) {
+      original_mute_states[*session_key] = (is_muted == TRUE);
+    }
+  }
+
+  if (set_mute) {
+    volume->SetMute(TRUE, nullptr);
+  } else {
+    // Unmute logic:
+    // - If we have recorded state for this session, respect it
+    // - If session is new (not in our records), unmute it
+    //   (it was likely created after hide, so it should be unmuted)
+    bool should_unmute = true;
+    if (session_key) {
+      auto state_it = original_mute_states.find(*session_key);
+      if (state_it != original_mute_states.end()) {
+        should_unmute = !state_it->second;  // unmute only if was not muted
+      }
+    }
+    if (should_unmute) {
+      volume->SetMute(FALSE, nullptr);
+    }
+  }
+}
+
 void MuteProcess(const std::vector<DWORD>& pids,
                  bool set_mute,
                  bool save_mute_state = false) {
-  CoInitialize(nullptr);
-  IMMDeviceEnumerator* enumerator = nullptr;
-  IMMDevice* device = nullptr;
-  IAudioSessionManager2* manager = nullptr;
-  IAudioSessionEnumerator* session_enumerator = nullptr;
-
-  CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                   IID_PPV_ARGS(&enumerator));
-  enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
-  device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
-                   (void**)&manager);
-  manager->GetSessionEnumerator(&session_enumerator);
-
-  int session_count = 0;
-  session_enumerator->GetCount(&session_count);
-  for (int i = 0; i < session_count; ++i) {
-    IAudioSessionControl* session = nullptr;
-    session_enumerator->GetSession(i, &session);
-    IAudioSessionControl2* session2 = nullptr;
-    if (SUCCEEDED(session->QueryInterface(__uuidof(IAudioSessionControl2),
-                                          (void**)&session2))) {
-      DWORD session_pid = 0;
-      session2->GetProcessId(&session_pid);
-
-      for (DWORD pid : pids) {
-        if (session_pid == pid) {
-          ISimpleAudioVolume* volume = nullptr;
-          if (SUCCEEDED(session2->QueryInterface(__uuidof(ISimpleAudioVolume),
-                                                 (void**)&volume))) {
-            if (save_mute_state) {
-              BOOL is_muted;
-              volume->GetMute(&is_muted);
-              original_mute_states[pid] = (is_muted == TRUE);
-            }
-
-            if (set_mute) {
-              volume->SetMute(TRUE, nullptr);
-            } else {
-              // Only unmute if the original state was not muted beforehand
-              auto it = original_mute_states.find(pid);
-              if (it != original_mute_states.end() && !it->second) {
-                volume->SetMute(FALSE, nullptr);
-              }
-            }
-            volume->Release();
-          }
-          break;
-        }
-      }
-      session2->Release();
-    }
-    session->Release();
+  ComInitializer com;
+  if (!com.IsInitialized()) {
+    return;
   }
 
-  session_enumerator->Release();
-  manager->Release();
-  device->Release();
-  enumerator->Release();
-  CoUninitialize();
+  ComPtr<IMMDeviceEnumerator> enumerator;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                              IID_PPV_ARGS(&enumerator)))) {
+    return;
+  }
+
+  ComPtr<IMMDevice> device;
+  if (FAILED(
+          enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device))) {
+    return;
+  }
+
+  ComPtr<IAudioSessionManager2> manager;
+  if (FAILED(
+          device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                           reinterpret_cast<void**>(manager.GetAddressOf())))) {
+    return;
+  }
+
+  ComPtr<IAudioSessionEnumerator> session_enumerator;
+  if (FAILED(manager->GetSessionEnumerator(&session_enumerator))) {
+    return;
+  }
+
+  int session_count = 0;
+  if (FAILED(session_enumerator->GetCount(&session_count))) {
+    return;
+  }
+
+  for (int i = 0; i < session_count; ++i) {
+    ComPtr<IAudioSessionControl> session;
+    if (SUCCEEDED(session_enumerator->GetSession(i, &session)) && session) {
+      ProcessAudioSession(session.Get(), pids, set_mute, save_mute_state);
+    }
+  }
 }
 
 void HideAndShow() {
-  auto chrome_pids = GetAppPids();
+  auto chrome_pids = GetBrowserPids();
   if (!is_hide) {
     original_mute_states.clear();
     EnumWindows(SearchChromeWindow, 0);
     MuteProcess(chrome_pids, true, true);
+    DebugLog(L"Boss key: hid {} windows", hwnd_list.size());
   } else {
+    DebugLog(L"Boss key: showing {} windows", hwnd_list.size());
     for (auto r_iter = hwnd_list.rbegin(); r_iter != hwnd_list.rend();
          ++r_iter) {
+      // Such as a picture-in-picture video.
+      const bool stays_on_top =
+          (GetWindowLongPtrW(*r_iter, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
       ShowWindow(*r_iter, SW_SHOW);
       SetWindowPos(*r_iter, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
       SetForegroundWindow(*r_iter);
-      SetWindowPos(*r_iter, HWND_NOTOPMOST, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE);
+      if (!stays_on_top) {
+        SetWindowPos(*r_iter, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE);
+      }
       SetActiveWindow(*r_iter);
     }
     hwnd_list.clear();
     MuteProcess(chrome_pids, false);
+    original_mute_states.clear();
   }
   is_hide = !is_hide;
 }
 
-void OnHotkey(HotkeyAction action) {
-  action();
-}
-
-void Hotkey(std::wstring_view keys, HotkeyAction action) {
-  if (keys.empty()) {
+void Hotkey(const std::wstring& keys, HotkeyAction action) {
+  const std::optional<KeyCombo> combo = ParseKeyCombo(keys);
+  if (!combo) {
+    DebugLog(L"Boss key '{}': can't read it, skipped", keys);
     return;
-  } else {
-    UINT flag = ParseHotkeys(keys.data());
-
-    std::thread th([flag, action]() {
-      RegisterHotKey(nullptr, 0, LOWORD(flag), HIWORD(flag));
-
-      MSG msg;
-      while (GetMessage(&msg, nullptr, 0, 0)) {
-        if (msg.message == WM_HOTKEY) {
-          OnHotkey(action);
-        }
-        TranslateMessage(&msg);
-        DispatchMessage(&msg);
-      }
-    });
-    th.detach();
   }
+
+  std::thread([combo = *combo, action, keys] {
+    // A process that hands its command line to the running browser would
+    // fail here against that browser's registration.
+    WaitForOwnedUserDataDirId();
+    // Fails with ERROR_HOTKEY_ALREADY_REGISTERED (1409) when another
+    // program holds the combination.
+    if (!RegisterHotKey(nullptr, 0, combo.modifiers | MOD_NOREPEAT, combo.vk)) {
+      DebugLog(L"Boss key '{}': can't register it, error {}", keys,
+               GetLastError());
+      return;
+    }
+
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0)) {
+      if (msg.message == WM_HOTKEY) {
+        action();
+      }
+      TranslateMessage(&msg);
+      DispatchMessage(&msg);
+    }
+  }).detach();
 }
 
 }  // anonymous namespace
 
-UINT ParseTranslateKey() {
-  const auto& translate_key = config.GetTranslateKey();
-  if (translate_key.empty()) {
-    return 0;
-  }
-  return ParseHotkeys(translate_key.c_str());
-}
-
 void GetHotkey() {
-  const auto& boss_key = config.GetBossKey();
-  if (!boss_key.empty()) {
-    Hotkey(boss_key, HideAndShow);
+  if (!config.boss_key.empty()) {
+    Hotkey(config.boss_key, HideAndShow);
   }
 }

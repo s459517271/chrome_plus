@@ -6,50 +6,104 @@ on:
       - main
     paths:
       - 'src/version.h'
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Build workflow run ID (for re-running a failed release)'
+        required: true
 
 jobs:
   release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        startsWith(
+          github.event.head_commit.message,
+          'build(release): bump version to '
+        ) &&
+        contains(github.event.head_commit.message, 'Build-Run-Id:')
+      )
     runs-on: ubuntu-latest
-
+    permissions:
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0
 
-      - name: Get Last Tag
-        run: |
-          LAST_TAG=$(git describe --tags $(git rev-list --tags --max-count=1) || echo "0.0.0")
-          echo "LAST_TAG=$LAST_TAG" >> $GITHUB_ENV
-
       - name: Get Version from version.h
         run: |
-          MAJOR=$(grep '#define RELEASE_VER_MAIN' src/version.h | awk '{print $3}')
-          MINOR=$(grep '#define RELEASE_VER_SUB' src/version.h | awk '{print $3}')
-          PATCH=$(grep '#define RELEASE_VER_FIX' src/version.h | awk '{print $3}')
-          VERSION="$MAJOR.$MINOR.$PATCH"
+          set -euo pipefail
+          get_define() {
+            awk -v name="$1" '
+              $1 == "#define" && $2 == name {
+                value = $3
+                gsub(/"/, "", value)
+                print value
+                found = 1
+                exit
+              }
+              END {
+                if (!found) {
+                  exit 1
+                }
+              }
+            ' src/version.h
+          }
+          MAJOR=$(get_define RELEASE_VER_MAIN)
+          MINOR=$(get_define RELEASE_VER_SUB)
+          PATCH=$(get_define RELEASE_VER_FIX)
+          PRE_SUFFIX=$(get_define RELEASE_VER_PRE_SUFFIX)
+          VERSION="$MAJOR.$MINOR.$PATCH$PRE_SUFFIX"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?$ ]]; then
+            echo "Invalid version '$VERSION' in src/version.h." >&2
+            exit 1
+          fi
           echo "VERSION=$VERSION" >> $GITHUB_ENV
+          if [ -n "$PRE_SUFFIX" ]; then
+            echo "IS_PRERELEASE=true" >> $GITHUB_ENV
+          else
+            echo "IS_PRERELEASE=false" >> $GITHUB_ENV
+          fi
+
+      - name: Get Last Tag
+        run: |
+          if [ "${{ env.IS_PRERELEASE }}" = "true" ]; then
+            LAST_TAG=$(git tag --sort=-version:refname | head -n 1)
+          else
+            LAST_TAG=$(git tag --sort=-version:refname | grep -v -- '-' | head -n 1)
+          fi
+          if [ -z "$LAST_TAG" ]; then LAST_TAG="0.0.0"; fi
+          echo "LAST_TAG=$LAST_TAG" >> $GITHUB_ENV
 
       - name: Create Tag
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "${{ env.VERSION }}" -m "${{ env.VERSION }}"
+          git tag -f -a "${{ env.VERSION }}" -m "${{ env.VERSION }}"
 
       - name: Generate Release Notes
         run: |
           chmod +x .github/workflows/genReleaseNote.sh
           .github/workflows/genReleaseNote.sh -v ${{ env.LAST_TAG }}...${{ env.VERSION }}
 
-      - name: Get Latest Workflow Run
+      - name: Get Build Run ID
         id: workflow
         run: |
-          RUN_ID=$(gh api repos/${{ github.repository }}/actions/workflows/build.yml/runs \
-            --jq '.workflow_runs[0].id')
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RUN_ID="${{ github.event.inputs.run_id }}"
+          else
+            RUN_ID=$(git log -1 --pretty=format:%b | grep -oP '(?<=Build-Run-Id: )\d+')
+          fi
+          if [ -z "$RUN_ID" ]; then
+            echo "Could not determine build run ID." >&2
+            exit 1
+          fi
           echo "run_id=$RUN_ID" >> $GITHUB_OUTPUT
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Get SetDll Latest Release
         id: setdll
@@ -61,7 +115,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download Build Artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: build_artifacts
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -75,9 +129,8 @@ jobs:
           cp -r build_artifacts/version-x86-${{ env.VERSION }}/* artifacts/x86/App/
           cp -r build_artifacts/version-x64-${{ env.VERSION }}/* artifacts/x64/App/
           cp -r build_artifacts/version-arm64-${{ env.VERSION }}/* artifacts/arm64/App/
-          cp src/chrome++.ini artifacts/x86/App/
-          cp src/chrome++.ini artifacts/x64/App/
-          cp src/chrome++.ini artifacts/arm64/App/
+          cp LICENSE artifacts/LICENSE.txt
+          cp THIRD_PARTY_NOTICES.txt artifacts/
           cd artifacts
           7z a -mx=9 -m0=lzma2 -mmt=on ../Chrome++_v${{ env.VERSION }}_x86_x64_arm64.7z *
           cd ..
@@ -88,24 +141,63 @@ jobs:
           wget -O setdll_latest.7z ${{ steps.setdll.outputs.download_url }}
           7z x setdll_latest.7z -o./setdll_package_contents
           rm setdll_latest.7z
-          cp ./build_artifacts/version-x86-${{ env.VERSION }}/version.dll ./setdll_package_contents/version-x86.dll
-          cp ./build_artifacts/version-x64-${{ env.VERSION }}/version.dll ./setdll_package_contents/version-x64.dll
-          cp ./build_artifacts/version-arm64-${{ env.VERSION }}/version.dll ./setdll_package_contents/version-arm64.dll
+          mkdir -p ./setdll_package_contents/{x86,x64,arm64}
+          cp ./build_artifacts/version-x86-${{ env.VERSION }}/version.dll ./setdll_package_contents/x86/lz32.dll
+          cp ./build_artifacts/version-x64-${{ env.VERSION }}/version.dll ./setdll_package_contents/x64/lz32.dll
+          cp ./build_artifacts/version-arm64-${{ env.VERSION }}/version.dll ./setdll_package_contents/arm64/lz32.dll
           cp ./src/chrome++.ini ./setdll_package_contents/chrome++.ini
+          cp ./LICENSE ./setdll_package_contents/LICENSE.txt
+          cp ./THIRD_PARTY_NOTICES.txt ./setdll_package_contents/
           cd setdll_package_contents
           echo "Contents of 'setdll_package_contents' directory before zipping:"
           ls -Al
           7z a -mx=9 -ms=on -m0=lzma2 -mmt=on ../setdll.7z *
           cd ..
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
+      # Pitstop reads this from releases/latest/download/ instead of GitHub's
+      # API, whose unauthenticated limit is shared by everyone on an IP.
+      - name: Write Update Manifest
+        run: |
+          ARCHIVE="Chrome++_v${{ env.VERSION }}_x86_x64_arm64.7z"
+          jq -n --arg version "${{ env.VERSION }}" \
+            --argjson size "$(stat -c %s "$ARCHIVE")" \
+            --arg sha256 "$(sha256sum "$ARCHIVE" | cut -d' ' -f1)" \
+            '{version: $version, size: $size, sha256: $sha256}' > update.json
+          cat update.json
+
+      # Pitstop checks this signature with the public key it embeds, so a
+      # mirror of the release can't swap the manifest or the archive it hashes.
+      - name: Sign Update Manifest
+        env:
+          SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          PUBLIC_KEY: +UiYiNq0o0gzxR3GkYgOTAj6HMD0SwItOKzct0eMOfA=
+        run: |
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          printf '%s\n' '-----BEGIN PUBLIC KEY-----' "MCowBQYDK2VwAyEA$PUBLIC_KEY" '-----END PUBLIC KEY-----' > "$RUNNER_TEMP/pub.pem"
+          openssl pkeyutl -sign -rawin -in update.json -inkey "$RUNNER_TEMP/key.pem" -out "$RUNNER_TEMP/sig"
+          rm "$RUNNER_TEMP/key.pem"
+          openssl pkeyutl -verify -rawin -in update.json -pubin -inkey "$RUNNER_TEMP/pub.pem" -sigfile "$RUNNER_TEMP/sig"
+          base64 -w0 "$RUNNER_TEMP/sig" > update.json.sig
+          cat update.json.sig
+
+      - name: Attest Release Packages
+        uses: actions/attest@v4
         with:
+          subject-path: |
+            Chrome++_v${{ env.VERSION }}_x86_x64_arm64.7z
+            setdll.7z
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v3.0.3
+        with:
+          token: ${{ secrets.TOKEN }}
           files: |
             Chrome++_v${{ env.VERSION }}_x86_x64_arm64.7z
             setdll.7z
+            update.json
+            update.json.sig
           body_path: release.md
           tag_name: ${{ env.VERSION }}
           name: ${{ env.VERSION }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.TOKEN }}
+          prerelease: ${{ env.IS_PRERELEASE }}
